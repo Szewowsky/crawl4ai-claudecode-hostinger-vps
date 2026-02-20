@@ -12,15 +12,14 @@ Browser/Claude Code → Traefik (już działa) → Crawl4AI (stawiamy)
 - **Crawl4AI** — self-hosted scraper z API REST + MCP (SSE transport). Chromium w Dockerze.
 - **Sieć** — `traefik-proxy` (external Docker network, już istnieje). Crawl4AI dołącza do niej.
 
-### Dual-auth (kluczowe!)
+### Single-auth: BasicAuth na wszystko
 
-Crawl4AI ma dwa interfejsy:
-- **Dashboard/Playground** (przeglądarka) → chroniony BasicAuth w Traefik (ludzie wpisują login/hasło)
-- **API + MCP** (endpointy `/crawl`, `/mcp`, `/health`, `/md`) → chroniony Bearer tokenem w samej aplikacji (maszyny wysyłają header)
+Crawl4AI ma jeden interfejs zabezpieczeń:
+- **Wszystkie ścieżki** (dashboard, API, MCP) → chronione BasicAuth w Traefik
 
-Problem: Traefik BasicAuth i Bearer token oba używają headera `Authorization`. Jeśli dasz BasicAuth na cały serwis, Traefik przechwytuje Bearer i API nie działa.
+**Dlaczego nie Bearer token?** Zmienna `CRAWL4AI_API_TOKEN` nie istnieje w Crawl4AI v0.8.0. JWT auth w aplikacji jest zepsuty z MCP bridge. BasicAuth na poziomie Traefik to jedyne działające zabezpieczenie.
 
-Rozwiązanie: **Dual-router pattern** — dwa osobne routery Traefik na tym samym serwisie, z różnym path matching i różnym middleware. Szczegóły w Fazie 3.
+Rozwiązanie: **Single-router pattern** — jeden router Traefik z BasicAuth middleware na całą domenę (`Host` rule). Klienty API (MCP, curl) wysyłają `Authorization: Basic base64(user:pass)`. Szczegóły w Fazie 3.
 
 ## Styl pracy
 
@@ -170,13 +169,7 @@ Jeśli Traefik NIE działa → STOP. Powiedz: "Traefik musi działać zanim post
 
 Wszystko generujesz na VPS (tam jest openssl).
 
-### 2.1 API Token
-```bash
-ssh -i KLUCZ root@IP "openssl rand -hex 32"
-```
-Zapisz wynik — to będzie `CRAWL4AI_API_TOKEN`.
-
-### 2.2 BasicAuth password + hash
+### 2.1 BasicAuth password + hash
 
 **KRYTYCZNE:** Generuj hasło BEZ znaków specjalnych (!, $, #, &, `, \). Znaki specjalne powodują problemy z bash history expansion przez SSH.
 
@@ -194,11 +187,10 @@ echo \"Hash: \$HASH\"
 **Dlaczego `printf` + stdin?**
 Bash history expansion zamienia `!` na poprzednią komendę nawet w single quotes przy przekazywaniu przez SSH. `htpasswd -nb user 'haslo!'` generuje hash dla `haslo\!` zamiast `haslo!`. Hasło działa z curl na VPS, ale nie z przeglądarki. Stdin omija ten problem całkowicie.
 
-### 2.3 Zapisz credentials do .env na VPS
+### 2.2 Zapisz credentials do .env na VPS
 
 ```bash
 ssh -i KLUCZ root@IP "mkdir -p /root/crawl4ai && cat > /root/crawl4ai/.env << 'ENVEOF'
-CRAWL4AI_API_TOKEN=WSTAW_TOKEN
 CRAWL4AI_DOMAIN=WSTAW_DOMENE
 BASIC_AUTH_USER=WSTAW_USERA
 BASIC_AUTH_PASS=WSTAW_HASLO_PLAINTEXT
@@ -207,12 +199,11 @@ ENVEOF
 "
 ```
 
-### 2.4 Status card
+### 2.3 Status card
 ```
 ╔══════════════════════════════════════╗
 ║        CREDENTIALS                  ║
 ╠══════════════════════════════════════╣
-║ API Token:    fd9d4d...  (64 chars) ║
 ║ BasicAuth:    admin / XxYyZz...     ║
 ║ Hash:         $apr1$...             ║
 ║ .env saved:   /root/crawl4ai/.env   ║
@@ -242,30 +233,20 @@ services:
     shm_size: "1g"
     env_file:
       - .env
-    environment:
-      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN}
     networks:
       - traefik-proxy
     labels:
       - traefik.enable=true
 
-      ## Router 1: Dashboard/Playground → BasicAuth
-      ## Łapie WSZYSTKO co NIE jest API endpointem
-      - traefik.http.routers.crawl4ai-web.rule=Host(`DOMAIN`) && !PathPrefix(`/crawl`) && !PathPrefix(`/mcp`) && !PathPrefix(`/health`) && !PathPrefix(`/md`)
-      - traefik.http.routers.crawl4ai-web.tls=true
-      - traefik.http.routers.crawl4ai-web.entrypoints=websecure
-      - traefik.http.routers.crawl4ai-web.tls.certresolver=CERT_RESOLVER
-      - traefik.http.routers.crawl4ai-web.middlewares=crawl4ai-auth
+      ## Single router: BasicAuth na wszystkie ścieżki
+      - traefik.http.routers.crawl4ai.rule=Host(`DOMAIN`)
+      - traefik.http.routers.crawl4ai.tls=true
+      - traefik.http.routers.crawl4ai.entrypoints=websecure
+      - traefik.http.routers.crawl4ai.tls.certresolver=CERT_RESOLVER
+      - traefik.http.routers.crawl4ai.middlewares=crawl4ai-auth
       - "traefik.http.middlewares.crawl4ai-auth.basicauth.users=USER:ESCAPED_HASH"
 
-      ## Router 2: API + MCP → BEZ BasicAuth (app chroni tokenem)
-      ## Łapie endpointy API: /crawl, /mcp, /health, /md
-      - traefik.http.routers.crawl4ai-api.rule=Host(`DOMAIN`) && (PathPrefix(`/crawl`) || PathPrefix(`/mcp`) || PathPrefix(`/health`) || PathPrefix(`/md`))
-      - traefik.http.routers.crawl4ai-api.tls=true
-      - traefik.http.routers.crawl4ai-api.entrypoints=websecure
-      - traefik.http.routers.crawl4ai-api.tls.certresolver=CERT_RESOLVER
-
-      ## Shared service (oba routery → ten sam kontener, port 11235)
+      ## Service config
       - traefik.http.services.crawl4ai.loadbalancer.server.port=11235
       ## KRYTYCZNE: flushInterval=-1 wyłącza buforowanie odpowiedzi.
       ## Bez tego Traefik buforuje SSE stream i MCP sesja umiera po ~2 min
@@ -326,7 +307,7 @@ Oczekiwany wynik: `crawl4ai Up X minutes`
 
 ### 4.2 Health endpoint
 ```bash
-ssh -i KLUCZ root@IP "curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer TOKEN' https://DOMAIN/health"
+ssh -i KLUCZ root@IP "curl -s -o /dev/null -w '%{http_code}' -u 'USER:PASS' https://DOMAIN/health"
 ```
 Oczekiwany wynik: `200`
 
@@ -347,15 +328,15 @@ ssh -i KLUCZ root@IP "curl -s -o /dev/null -w '%{http_code}' -u 'USER:PASS' http
 ```
 Oczekiwany wynik: `401` bez auth, `200` z auth.
 
-### 4.5 API Bearer token
+### 4.5 API z BasicAuth
 ```bash
-ssh -i KLUCZ root@IP "curl -s -H 'Authorization: Bearer TOKEN' https://DOMAIN/crawl -X POST -H 'Content-Type: application/json' -d '{\"urls\":[\"https://example.com\"],\"crawler_config\":{\"word_count_threshold\":50}}' | head -c 500"
+ssh -i KLUCZ root@IP "curl -s -u 'USER:PASS' https://DOMAIN/crawl -X POST -H 'Content-Type: application/json' -d '{\"urls\":[\"https://example.com\"],\"crawler_config\":{\"word_count_threshold\":50}}' | head -c 500"
 ```
 Oczekiwany wynik: JSON z crawl result (markdown content z example.com).
 
 ### 4.6 MCP SSE
 ```bash
-ssh -i KLUCZ root@IP "curl -N -H 'Authorization: Bearer TOKEN' --max-time 5 https://DOMAIN/mcp/sse 2>/dev/null | head -5"
+ssh -i KLUCZ root@IP "curl -N -u 'USER:PASS' --max-time 5 https://DOMAIN/mcp/sse 2>/dev/null | head -5"
 ```
 Oczekiwany wynik: `event: endpoint` + `data:` z session URL.
 
@@ -369,7 +350,7 @@ Oczekiwany wynik: `event: endpoint` + `data:` z session URL.
 ║ 2. Health endpoint:      ✅ / ❌         ║
 ║ 3. SSL certificate:      ✅ / ❌         ║
 ║ 4. Dashboard BasicAuth:  ✅ / ❌         ║
-║ 5. API Bearer token:     ✅ / ❌         ║
+║ 5. API BasicAuth:        ✅ / ❌         ║
 ║ 6. MCP SSE stream:       ✅ / ❌         ║
 ╠══════════════════════════════════════════╣
 ║ RESULT: ALL PASSED / X FAILED            ║
@@ -391,11 +372,16 @@ Wygeneruj plik `.mcp.json` w **lokalnym katalogu projektu** (nie na VPS!):
       "type": "sse",
       "url": "https://DOMAIN/mcp/sse",
       "headers": {
-        "Authorization": "Bearer TOKEN"
+        "Authorization": "Basic BASE64_Z_USER_PASS"
       }
     }
   }
 }
+```
+
+**Jak wygenerować Base64:**
+```bash
+echo -n 'USER:PASS' | base64
 ```
 
 Powiedz użytkownikowi:
@@ -416,10 +402,11 @@ Pokaż PEŁNE podsumowanie. **NIE używaj ramek ASCII z bocznymi krawędziami** 
 
   Dashboard:  https://DOMAIN/
   Login:      USER / PASS
+  Auth:       BasicAuth (na wszystkie ścieżki)
 
   API:        https://DOMAIN/crawl
   MCP:        https://DOMAIN/mcp/sse
-  Token:      TOKEN
+  (API i MCP używają tego samego BasicAuth)
 
   Pliki na VPS:
     /root/crawl4ai/docker-compose.yml
@@ -446,7 +433,7 @@ Gdy coś nie działa — sprawdź tu zanim zaczniesz googlać.
 
 | Problem | Przyczyna | Fix |
 |---------|-----------|-----|
-| API zwraca 401 mimo Bearer token | BasicAuth przechwytuje header `Authorization` | Sprawdź dual-router: endpointy API (`/crawl`, `/mcp`, `/health`, `/md`) muszą być na routerze BEZ BasicAuth middleware |
+| `CRAWL4AI_API_TOKEN` nie działa | Zmienna `CRAWL4AI_API_TOKEN` nie istnieje w Crawl4AI v0.8.0. JWT auth jest zepsuty z MCP bridge | Użyj BasicAuth w Traefik (single-router). Nie ustawiaj `CRAWL4AI_API_TOKEN` w environment |
 | MCP "Could not find session" po ~2 min | Traefik buforuje SSE responses | Sprawdź label `flushInterval=-1` na service crawl4ai |
 | BasicAuth hasło nie działa w przeglądarce (ale z curl OK) | Bash history expansion zepsuła hash (znak `!`) | Przelicz hash: `printf '%s' 'HASLO' \| openssl passwd -apr1 -stdin`. Nie przekazuj haseł z `!` jako argument CLI |
 | SSL cert nie wydany (curl: certificate problem) | DNS nie wskazuje na VPS | Sprawdź: `host DOMAIN` musi zwracać IP VPS-a. Po poprawce DNS poczekaj ~60s |

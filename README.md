@@ -37,10 +37,10 @@ Resztę (tokeny, hashe, pliki konfiguracyjne) generuje automatycznie.
 **Fazy wspólne:**
 - Faza 0 — SSH key setup (bez hasła przy kolejnych połączeniach)
 - Faza 1 — assessment VPS (Docker, Traefik, zasoby)
-- Faza 2 — generowanie credentials (API token, BasicAuth hash, klucze szyfrowania)
+- Faza 2 — generowanie credentials (BasicAuth hash, klucze szyfrowania)
 
 **Crawl4AI:**
-- Faza 3 — deploy z dual-router Traefik (BasicAuth dla dashboardu, Bearer token dla API/MCP)
+- Faza 3 — deploy z single-router Traefik (BasicAuth na wszystkie ścieżki)
 - Faza 4 — weryfikacja (6 checkpointów: health, SSL, auth, API, MCP SSE)
 - Faza 5 — generowanie `.mcp.json` do podłączenia w Claude Code
 
@@ -60,7 +60,7 @@ Crawl4AI podłączasz do Claude Code przez `.mcp.json`:
       "type": "sse",
       "url": "https://twoja-domena.com/mcp/sse",
       "headers": {
-        "Authorization": "Bearer TWOJ_TOKEN"
+        "Authorization": "Basic BASE64_Z_USER:PASS"
       }
     }
   }
@@ -69,7 +69,7 @@ Crawl4AI podłączasz do Claude Code przez `.mcp.json`:
 
 ## Znane gotchas
 
-- **Dual-router pattern** — Traefik BasicAuth i Bearer token oba używają headera `Authorization`. Bez dwóch osobnych routerów API nie działa. Rozwiązane w konfiguracji.
+- **`CRAWL4AI_API_TOKEN` nie istnieje w v0.8.0** — zmienna środowiskowa `CRAWL4AI_API_TOKEN` nie jest obsługiwana w Crawl4AI v0.8.0+. JWT auth jest zepsuty z MCP bridge. Jedyne działające zabezpieczenie to BasicAuth na poziomie Traefik.
 - **flushInterval=-1** — bez tego Traefik buforuje SSE stream i MCP sesja umiera po ~2 min z błędem "Could not find session".
 - **Hasła bez znaków specjalnych** — bash history expansion przez SSH psuje hashe z `!`. Skrypt generuje bezpieczne hasła alfanumeryczne.
 - **`$$` w docker-compose** — każdy `$` w BasicAuth hashu musi być zdublowany.
@@ -78,15 +78,15 @@ Pełna tabela troubleshooting w każdym pliku CLAUDE.md.
 
 ## Bezpieczeństwo
 
-Setup stosuje **dual-auth** — dwie niezależne warstwy zabezpieczeń:
+Setup stosuje **BasicAuth** na wszystkie ścieżki (single-router pattern):
 
 | Interfejs | Zabezpieczenie | Warstwa |
 |-----------|---------------|---------|
 | Dashboard/Playground (przeglądarka) | BasicAuth (login + hasło) | Traefik middleware |
-| API + MCP (`/crawl`, `/mcp`, `/health`, `/md`) | Bearer token (`CRAWL4AI_API_TOKEN`) | Aplikacja Crawl4AI |
+| API + MCP (`/crawl`, `/mcp`, `/health`, `/md`) | BasicAuth (ten sam login + hasło) | Traefik middleware |
 
-**Jak to działa:** Traefik kieruje ruch do dwóch osobnych routerów. Dashboard wymaga BasicAuth (Traefik blokuje bez loginu). Endpointy API nie mają BasicAuth (bo Traefik przechwytuje header `Authorization` i Bearer by nie przeszedł) — zamiast tego aplikacja Crawl4AI sama sprawdza Bearer token. Bez tokena → `401 Unauthorized`.
+**Jak to działa:** Traefik ma jeden router z BasicAuth middleware na całą domenę (`Host` rule). Zarówno dashboard, jak i API/MCP wymagają tych samych credentials. Klienty API (w tym `.mcp.json`) wysyłają header `Authorization: Basic base64(user:pass)`.
 
-Token jest generowany automatycznie w Fazie 2 (`openssl rand -hex 32`), zapisywany w `.env` na VPS i przekazywany do kontenera jako zmienna środowiskowa `CRAWL4AI_API_TOKEN`. Ten sam token trafia do `.mcp.json` w headerze `Authorization: Bearer ...`.
+**Dlaczego nie Bearer token?** Zmienna `CRAWL4AI_API_TOKEN` nie istnieje w Crawl4AI v0.8.0. JWT auth w aplikacji jest zepsuty przy użyciu z MCP bridge. BasicAuth na poziomie Traefik to jedyny stabilny sposób zabezpieczenia — działa zarówno z przeglądarką, jak i z MCP/API.
 
-> **Uwaga:** Ruch API przechodzi przez Traefik do kontenera bez filtrowania na poziomie proxy — to aplikacja odrzuca nieautoryzowane requesty. To standardowy pattern (tak działa każde API z Bearer auth), ale jeśli chcesz dodatkową warstwę "defense in depth", możesz dodać Traefik [ForwardAuth](https://doc.traefik.io/traefik/middlewares/http/forwardauth/) middleware.
+Hasło jest generowane automatycznie w Fazie 2 (`openssl rand`), hashowane do formatu APR1 i zapisywane jako label w docker-compose.yml. Ten sam user:pass trafia do `.mcp.json` zakodowany w Base64.
