@@ -75,3 +75,18 @@ Crawl4AI podłączasz do Claude Code przez `.mcp.json`:
 - **`$$` w docker-compose** — każdy `$` w BasicAuth hashu musi być zdublowany.
 
 Pełna tabela troubleshooting w każdym pliku CLAUDE.md.
+
+## Bezpieczeństwo
+
+Setup stosuje **dual-auth** — dwie niezależne warstwy zabezpieczeń:
+
+| Interfejs | Zabezpieczenie | Warstwa |
+|-----------|---------------|---------|
+| Dashboard/Playground (przeglądarka) | BasicAuth (login + hasło) | Traefik middleware |
+| API + MCP (`/crawl`, `/mcp`, `/health`, `/md`) | Bearer token (`CRAWL4AI_API_TOKEN`) | Aplikacja Crawl4AI |
+
+**Jak to działa:** Traefik kieruje ruch do dwóch osobnych routerów. Dashboard wymaga BasicAuth (Traefik blokuje bez loginu). Endpointy API nie mają BasicAuth (bo Traefik przechwytuje header `Authorization` i Bearer by nie przeszedł) — zamiast tego aplikacja Crawl4AI sama sprawdza Bearer token. Bez tokena → `401 Unauthorized`.
+
+Token jest generowany automatycznie w Fazie 2 (`openssl rand -hex 32`), zapisywany w `.env` na VPS i przekazywany do kontenera jako zmienna środowiskowa `CRAWL4AI_API_TOKEN`. Ten sam token trafia do `.mcp.json` w headerze `Authorization: Bearer ...`.
+
+> **Uwaga:** Ruch API przechodzi przez Traefik do kontenera bez filtrowania na poziomie proxy — to aplikacja odrzuca nieautoryzowane requesty. To standardowy pattern (tak działa każde API z Bearer auth), ale jeśli chcesz dodatkową warstwę "defense in depth", możesz dodać Traefik [ForwardAuth](https://doc.traefik.io/traefik/middlewares/http/forwardauth/) middleware.
